@@ -399,45 +399,88 @@ class VideoGenerationWorkflow:
 
     @instrument_workflow("apply_overlays")
     async def _apply_overlays(self, state: VideoGenerationState) -> VideoGenerationState:
-        """Apply visual overlays: intro card, step labels, outro."""
+        """Apply visual overlays: logo animation, step labels, watermark.
+
+        Phase 1 changes:
+        - Replaced static intro/outro cards with animated logo reveal
+        - Added logo watermark on final frames
+        - Kept step labels for in-demo context
+        """
         job = state["job"]
         job.update_status(VideoJobStatus.OVERLAYING, progress=56)
         job.current_step = "Adding visual overlays..."
 
         logger.info(f"Applying overlays for job {job.id}")
 
+        shots = state["shots"]
+
         try:
-            from video_generator.services.overlay_service import OverlayService
-
-            overlay_service = OverlayService()
-
-            # Get brand colors from site model (if available)
+            # Get brand colors and logo from site model
             site_model = state.get("site_model")
             brand_colors = site_model.brand_colors if site_model else None
 
-            video_overlays = self._build_video_overlays(job, brand_colors=brand_colors)
-            state["video_overlays"] = video_overlays
+            logo_url = None
+            accent_color = settings.overlay_accent_color
 
-            has_overlays = (
-                video_overlays.intro is not None
-                or video_overlays.outro is not None
-                or video_overlays.show_step_numbers
-            )
+            if brand_colors:
+                logo_url = brand_colors.get_logo_url()
+                if brand_colors.has_usable_colors():
+                    accent_color = brand_colors.get_accent_color(default=accent_color)
 
-            if has_overlays:
-                shots = await overlay_service.apply_overlays(
-                    shots=state["shots"],
-                    video_overlays=video_overlays,
+            # === Logo Animation (replaces static intro card) ===
+            if settings.enable_logo_animation and logo_url:
+                from video_generator.services.logo_animation import LogoAnimationService
+
+                logo_service = LogoAnimationService()
+                logo_intro = await logo_service.create_logo_intro(
+                    logo_url=logo_url,
+                    accent_color=accent_color,
+                    duration_ms=settings.logo_animation_duration_ms,
                 )
-                state["shots"] = shots
-                logger.info("Applied overlays to video")
-            else:
-                logger.info("No overlays enabled")
 
+                if logo_intro:
+                    # IMPORTANT: Do NOT modify existing shot sequences!
+                    # Logo intro is a synthetic shot (sequence=0) that should be filtered
+                    # out during narration/audio processing.
+                    logo_intro.sequence = 0  # Mark as synthetic
+                    shots.insert(0, logo_intro)
+                    logger.info(f"Added logo animation intro (sequence=0, synthetic)")
+
+            # === Step Labels (during demo) ===
+            if settings.enable_step_labels:
+                from video_generator.services.overlay_service import OverlayService
+
+                overlay_service = OverlayService()
+                video_overlays = self._build_video_overlays(job, brand_colors=brand_colors)
+                state["video_overlays"] = video_overlays
+
+                if video_overlays.show_step_numbers:
+                    shots = await overlay_service.apply_overlays(
+                        shots=shots,
+                        video_overlays=video_overlays,
+                    )
+                    logger.info("Applied step labels to shots")
+
+            # === Logo Watermark (on final frames, replaces outro card) ===
+            if settings.enable_logo_watermark and logo_url:
+                from video_generator.services.logo_animation import LogoAnimationService
+
+                logo_service = LogoAnimationService()
+                shots = await logo_service.apply_logo_watermark(
+                    shots=shots,
+                    logo_url=logo_url,
+                    duration_ms=settings.logo_watermark_duration_ms,
+                    opacity=settings.logo_watermark_opacity,
+                )
+                logger.info(f"Added logo watermark to final {settings.logo_watermark_duration_ms}ms")
+
+            state["shots"] = shots
             job.update_status(VideoJobStatus.OVERLAYING, progress=58)
 
         except Exception as e:
             logger.warning(f"Overlay failed: {e}, continuing without overlays")
+            import traceback
+            traceback.print_exc()
 
         return state
 
@@ -446,7 +489,12 @@ class VideoGenerationWorkflow:
         job: VideoJob,
         brand_colors: BrandColors | None = None,
     ) -> VideoOverlays:
-        """Build VideoOverlays configuration from job settings.
+        """Build VideoOverlays configuration for in-demo overlays.
+
+        Note: Static intro/outro cards are DEPRECATED. We now use:
+        - Logo animation for intro (handled separately)
+        - Logo watermark for outro (handled separately)
+        - This method only configures step labels and other in-demo overlays.
 
         Args:
             job: Video job with overlay configuration
@@ -462,66 +510,24 @@ class VideoGenerationWorkflow:
         # 2. Brand colors from site (if use_site_colors enabled)
         # 3. Default from settings
         accent_color = overlay_config.accent_color
-        logo_url = None
 
         if overlay_config.use_site_colors and brand_colors:
-            if not accent_color:
+            if not accent_color and brand_colors.has_usable_colors():
                 accent_color = brand_colors.get_accent_color(default=settings.overlay_accent_color)
-                if brand_colors.has_usable_colors():
-                    logger.info(f"🎨 Using site brand color for overlays: {accent_color}")
-
-            # Extract logo URL if available
-            if brand_colors.has_logo():
-                logo_url = brand_colors.get_logo_url()
-                logger.info(f"🏷️ Using site logo in overlays: {logo_url[:60]}...")
+                logger.info(f"🎨 Using site brand color for overlays: {accent_color}")
 
         default_style = OverlayStyle(
             accent_color=accent_color or settings.overlay_accent_color,
             background_color=overlay_config.background_color or settings.overlay_background_color,
             text_color=overlay_config.text_color or settings.overlay_text_color,
             font_family=settings.overlay_font_family,
-            logo_url=logo_url,
         )
 
-        intro = None
-        if overlay_config.enable_intro and settings.enable_intro_card:
-            # Generate a clean intro title from the goal
-            intro_title = overlay_config.intro_title
-            if not intro_title:
-                # Use the goal directly, capitalize first letter
-                intro_title = job.config.goal
-                if intro_title and intro_title[0].islower():
-                    intro_title = intro_title[0].upper() + intro_title[1:]
-
-            # Generate a cleaner subtitle (domain only, not full URL)
-            intro_subtitle = overlay_config.intro_subtitle
-            if not intro_subtitle:
-                from urllib.parse import urlparse
-                parsed_url = urlparse(job.config.url)
-                intro_subtitle = parsed_url.netloc  # Just "demo.neatix.ai" not full URL
-
-            intro = Overlay(
-                type=OverlayType.TITLE_CARD,
-                position=OverlayPosition.FULL_SCREEN,
-                title=intro_title,
-                subtitle=intro_subtitle,
-                style=default_style,
-            )
-
-        outro = None
-        if overlay_config.enable_outro and settings.enable_outro_card:
-            outro = Overlay(
-                type=OverlayType.OUTRO_CARD,
-                position=OverlayPosition.FULL_SCREEN,
-                title=overlay_config.outro_title or "Thanks for watching",
-                subtitle=overlay_config.outro_subtitle or "Questions? We're here to help.",
-                style=default_style,
-            )
-
+        # No intro/outro cards - we use logo animation instead
         return VideoOverlays(
             job_id=job.id,
-            intro=intro,
-            outro=outro,
+            intro=None,  # Replaced by logo animation
+            outro=None,  # Replaced by logo watermark
             show_step_numbers=overlay_config.enable_step_labels and settings.enable_step_labels,
             show_progress_bar=overlay_config.enable_progress_bar and settings.enable_progress_bar,
             default_style=default_style,
@@ -567,17 +573,41 @@ you MUST stay within the word limits to avoid audio overlapping into the next sh
                 voice_id=job.config.voice_id,
             )
 
-            for seg_result in result.segments:
+            # Filter out synthetic shots (sequence <= 0, e.g., logo intro)
+            # These don't need narration
+            all_shots = state["shots"]
+            shots = [s for s in all_shots if s.sequence > 0]
+            synthetic_count = len(all_shots) - len(shots)
+
+            # Debug logging
+            logger.info(
+                f"📊 Narration alignment debug: "
+                f"All shots={len(all_shots)}, Synthetic={synthetic_count}, For narration={len(shots)}"
+            )
+
+            # Use positional matching instead of relying on AI's shot_sequence values
+            # The AI returns segments in order, so segments[0] is for shots[0], etc.
+            for i, seg_result in enumerate(result.segments):
+                if i >= len(shots):
+                    logger.warning(f"AI returned more segments ({len(result.segments)}) than shots ({len(shots)})")
+                    break
+
+                shot = shots[i]
                 segment = NarrationSegment.from_text(
-                    shot_sequence=seg_result.shot_sequence,
+                    shot_sequence=shot.sequence,  # Use actual shot sequence, not AI's
                     text=seg_result.text,
                 )
                 script.add_segment(segment)
 
                 # Update shot with narration text
-                for shot in state["shots"]:
-                    if shot.sequence == seg_result.shot_sequence:
-                        shot.narration_text = seg_result.text
+                shot.narration_text = seg_result.text
+                logger.debug(f"Assigned narration to shot {shot.sequence}: {seg_result.text[:50]}...")
+
+            if len(result.segments) < len(shots):
+                logger.warning(
+                    f"AI returned fewer segments ({len(result.segments)}) than shots ({len(shots)}). "
+                    f"Shots {len(result.segments)+1}-{len(shots)} will have no narration."
+                )
 
             state["narration_script"] = script
             job.narration_script = script.model_dump()
@@ -610,8 +640,21 @@ you MUST stay within the word limits to avoid audio overlapping into the next sh
             tts = TTSService()
             script = state["narration_script"]
 
+            # Filter out synthetic shots (sequence <= 0, e.g., logo intro)
+            # These don't have audio and shouldn't affect sync
+            all_shots = state["shots"]
+            shots = [s for s in all_shots if s.sequence > 0]
+            synthetic_count = len(all_shots) - len(shots)
+
+            # Debug logging
+            logger.info(
+                f"📊 Audio sync debug: "
+                f"All shots={len(all_shots)}, Synthetic={synthetic_count}, For audio={len(shots)}"
+            )
+
             # SYNC FIX: Extract shot durations for audio-video synchronization
-            shot_durations = [shot.duration_ms for shot in state["shots"]]
+            # Only use durations from real shots, not synthetic ones
+            shot_durations = [shot.duration_ms for shot in shots]
 
             audio_path = await tts.synthesize_script(
                 script,

@@ -158,8 +158,9 @@ class ShotOverlays(BaseModel):
 class VideoOverlayConfig(BaseModel):
     """User-provided overlay configuration options."""
 
-    enable_intro: bool = Field(default=True, description="Show intro title card")
-    enable_outro: bool = Field(default=True, description="Show outro card")
+    # DEPRECATED: Static intro/outro cards are replaced by logo animation
+    enable_intro: bool = Field(default=False, description="DEPRECATED: Use logo animation instead")
+    enable_outro: bool = Field(default=False, description="DEPRECATED: Use logo watermark instead")
     enable_step_labels: bool = Field(default=True, description="Show step number labels")
     enable_progress_bar: bool = Field(default=False, description="Show progress bar")
     enable_captions: bool = Field(default=False, description="Show captions from narration")

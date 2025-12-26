@@ -96,11 +96,18 @@ class Settings(BaseSettings):
 
     # Overlay Configuration
     enable_overlays: bool = Field(True, description="Enable visual overlays")
-    enable_intro_card: bool = Field(True, description="Enable intro title card")
-    enable_outro_card: bool = Field(True, description="Enable outro card")
+    enable_intro_card: bool = Field(False, description="DEPRECATED: Use logo animation instead")
+    enable_outro_card: bool = Field(False, description="DEPRECATED: End on product instead")
     enable_step_labels: bool = Field(True, description="Enable step number labels")
     enable_progress_bar: bool = Field(False, description="Enable progress bar at bottom")
     enable_captions: bool = Field(False, description="Enable captions from narration")
+
+    # Logo Animation Configuration (Phase 1 - replaces static intro/outro)
+    enable_logo_animation: bool = Field(True, description="Enable animated logo reveal at start")
+    logo_animation_duration_ms: int = Field(1500, description="Logo animation duration (ms)")
+    enable_logo_watermark: bool = Field(True, description="Show small logo watermark at end")
+    logo_watermark_duration_ms: int = Field(3000, description="How long to show watermark at end (ms)")
+    logo_watermark_opacity: float = Field(0.6, description="Watermark opacity (0.0-1.0)")
 
     # Overlay Style Defaults
     overlay_background_color: str = Field(
